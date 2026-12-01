@@ -1,0 +1,434 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g., v1.19)'
+        required: true
+        type: string
+      release_name:
+        description: 'Release title (defaults to "RABCDAsm <tag>")'
+        required: false
+        type: string
+      draft:
+        description: 'Create as a draft release'
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: 'Mark as a pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  XZ_VERSION: '5.8.4'
+  XZ_SHA256: '0014c7886930454fe8bd4228665b51af55eeae560ea135c9c4cd33f55b2591d9'
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            platform: linux
+            arch: x86_64
+            archive_ext: tar.gz
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            archive_ext: tar.gz
+          - target: macos-x86_64
+            runner: macos-15-intel
+            platform: macos
+            arch: x86_64
+            archive_ext: tar.gz
+            macos_deployment_target: '10.15'
+          - target: macos-arm64
+            runner: macos-latest
+            platform: macos
+            arch: arm64
+            archive_ext: tar.gz
+            macos_deployment_target: '11.0'
+          - target: windows-x86_64
+            runner: windows-latest
+            platform: windows
+            arch: x86_64
+            archive_ext: zip
+            msvc_arch: x64
+            cmake_arch: x64
+          - target: windows-arm64
+            runner: windows-11-arm
+            platform: windows
+            arch: arm64
+            archive_ext: zip
+            msvc_arch: arm64
+            cmake_arch: ARM64
+            ldc_triple: aarch64-windows-msvc
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup MSVC developer environment
+        if: matrix.platform == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Setup D compiler (LDC latest)
+        uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-latest
+
+      - name: Show compiler version
+        shell: bash
+        run: ldc2 --version
+
+      - name: Build static liblzma
+        shell: bash
+        env:
+          BUILD_PLATFORM: ${{ matrix.platform }}
+          CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
+          MSYS_NO_PATHCONV: '1'
+        run: |
+          set -euo pipefail
+
+          WORK_TEMP="$RUNNER_TEMP"
+          if [ "$BUILD_PLATFORM" = "windows" ]; then
+            WORK_TEMP="$(cygpath -u "$RUNNER_TEMP")"
+          fi
+
+          XZ_WORK="$WORK_TEMP/xz"
+          XZ_LIB_DIR="$WORK_TEMP/lzma-lib"
+          mkdir -p "$XZ_WORK" "$XZ_LIB_DIR"
+
+          XZ_TARBALL_NAME="xz-${XZ_VERSION}.tar.gz"
+          (
+            cd "$XZ_WORK"
+            curl -fL --retry 3 --max-time 120 \
+              "https://github.com/tukaani-project/xz/releases/download/v${XZ_VERSION}/${XZ_TARBALL_NAME}" \
+              -o "$XZ_TARBALL_NAME"
+
+            if command -v sha256sum >/dev/null 2>&1; then
+              ACTUAL_SHA256=$(sha256sum < "$XZ_TARBALL_NAME" | awk '{print $1}')
+            else
+              ACTUAL_SHA256=$(shasum -a 256 < "$XZ_TARBALL_NAME" | awk '{print $1}')
+            fi
+            if [ "$ACTUAL_SHA256" != "$XZ_SHA256" ]; then
+              echo "SHA-256 mismatch for ${XZ_TARBALL_NAME}: got $ACTUAL_SHA256, expected $XZ_SHA256" >&2
+              exit 1
+            fi
+
+            tar -xzf "$XZ_TARBALL_NAME"
+          )
+          XZ_SRC="$XZ_WORK/xz-${XZ_VERSION}"
+          XZ_BUILD="$XZ_WORK/build"
+
+          if [ "$BUILD_PLATFORM" = "windows" ]; then
+            cmake -S "$(cygpath -w "$XZ_SRC")" -B "$(cygpath -w "$XZ_BUILD")" \
+              -A "$CMAKE_ARCH" \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
+              -DXZ_NLS=OFF \
+              -DXZ_DOC=OFF \
+              -DBUILD_TESTING=OFF
+            cmake --build "$(cygpath -w "$XZ_BUILD")" --config Release --target liblzma --parallel
+
+            # Remove the legacy 32-bit OMF import library in the repo root so the
+            # linker uses our newly built static COFF liblzma.lib instead.
+            rm -f liblzma.lib
+            cp "$XZ_BUILD/Release/lzma.lib" "$XZ_LIB_DIR/liblzma.lib"
+            echo "XZ_LIB_DIR_NATIVE=$(cygpath -w "$XZ_LIB_DIR")" >> "$GITHUB_ENV"
+          else
+            CMAKE_EXTRA_ARGS=()
+            if [ "$BUILD_PLATFORM" = "macos" ] && [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
+              CMAKE_EXTRA_ARGS+=("-DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET}")
+            fi
+            cmake -S "$XZ_SRC" -B "$XZ_BUILD" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DXZ_NLS=OFF \
+              -DXZ_DOC=OFF \
+              -DBUILD_TESTING=OFF \
+              "${CMAKE_EXTRA_ARGS[@]}"
+            cmake --build "$XZ_BUILD" --target liblzma --parallel
+
+            cp "$XZ_BUILD/liblzma.a" "$XZ_LIB_DIR/liblzma.a"
+            echo "XZ_LIB_DIR_NATIVE=$XZ_LIB_DIR" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run compiler and LZMA smoke tests
+        shell: bash
+        env:
+          BUILD_PLATFORM: ${{ matrix.platform }}
+          LDC_TRIPLE: ${{ matrix.ldc_triple }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
+          MSYS_NO_PATHCONV: '1'
+        run: |
+          set -euo pipefail
+
+          WORK_TEMP="$RUNNER_TEMP"
+          if [ "$BUILD_PLATFORM" = "windows" ]; then
+            WORK_TEMP="$(cygpath -u "$RUNNER_TEMP")"
+          fi
+
+          TEST_DIR="$WORK_TEMP/smoke-test"
+          mkdir -p "$TEST_DIR"
+
+          cat > "$TEST_DIR/smoke_test.d" <<'EOF'
+          import assembler;
+          import lzma;
+          import std.exception;
+          import std.format;
+          import std.stdio;
+
+          void main()
+          {
+              // Matches build_rabcdasm.d regression checks (DMD bugs 11508 & 15861)
+              foreach (c; "_")
+                  enforce(Assembler.isWordChar(c), "Compiler bug 11508 check failed");
+              enforce(format("%.18g", 4286853117.0) == "4286853117", "Compiler bug 15861 check failed");
+
+              // Matches build_rabcdasm.d LZMA round-trip check
+              LZMAHeader header;
+              auto data = cast(immutable(ubyte)[])"Lorem ipsum dolor sit amet, consectetur adipisicing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.";
+              auto cdata = lzmaCompress(data, &header);
+              header.decompressedSize = data.length;
+              auto ddata = lzmaDecompress(header, cdata);
+              enforce(data == ddata, "LZMA round-trip check failed");
+              writeln("Smoke tests passed!");
+          }
+          EOF
+
+          EXE_EXT=""
+          TEST_DIR_NATIVE="$TEST_DIR"
+          SMOKE_SRC_NATIVE="$TEST_DIR/smoke_test.d"
+          SMOKE_BIN_NATIVE="$TEST_DIR/smoke_test"
+          if [ "$BUILD_PLATFORM" = "windows" ]; then
+            EXE_EXT=".exe"
+            TEST_DIR_NATIVE="$(cygpath -w "$TEST_DIR")"
+            SMOKE_SRC_NATIVE="$(cygpath -w "$TEST_DIR/smoke_test.d")"
+            SMOKE_BIN_NATIVE="$(cygpath -w "$TEST_DIR/smoke_test${EXE_EXT}")"
+          fi
+
+          LDC_FLAGS=(-O --enable-inlining -i -I=. --d-version=HAVE_LZMA "-od=${TEST_DIR_NATIVE}" "-L=-L${XZ_LIB_DIR_NATIVE}")
+          if [ -n "${LDC_TRIPLE:-}" ]; then
+            LDC_FLAGS+=("--mtriple=${LDC_TRIPLE}")
+          fi
+
+          ldc2 "${LDC_FLAGS[@]}" "-of=${SMOKE_BIN_NATIVE}" "${SMOKE_SRC_NATIVE}"
+          "$TEST_DIR/smoke_test${EXE_EXT}"
+
+      - name: Build RABCDAsm
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          BUILD_TARGET: ${{ matrix.target }}
+          BUILD_PLATFORM: ${{ matrix.platform }}
+          LDC_TRIPLE: ${{ matrix.ldc_triple }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
+          MSYS_NO_PATHCONV: '1'
+        run: |
+          set -euo pipefail
+
+          WORK_TEMP="$RUNNER_TEMP"
+          if [ "$BUILD_PLATFORM" = "windows" ]; then
+            WORK_TEMP="$(cygpath -u "$RUNNER_TEMP")"
+          fi
+
+          ARCHIVE_NAME="rabcdasm-${TAG}-${BUILD_TARGET}"
+          STAGE_PARENT="$WORK_TEMP/stage"
+          STAGE_DIR="$STAGE_PARENT/$ARCHIVE_NAME"
+          OBJ_DIR="$WORK_TEMP/obj"
+          mkdir -p "$STAGE_DIR" "$OBJ_DIR"
+
+          EXE_EXT=""
+          OBJ_DIR_NATIVE="$OBJ_DIR"
+          if [ "$BUILD_PLATFORM" = "windows" ]; then
+            EXE_EXT=".exe"
+            OBJ_DIR_NATIVE="$(cygpath -w "$OBJ_DIR")"
+          fi
+
+          LDC_FLAGS=(-O --enable-inlining -i --d-version=HAVE_LZMA "-od=${OBJ_DIR_NATIVE}" "-L=-L${XZ_LIB_DIR_NATIVE}")
+          if [ -n "${LDC_TRIPLE:-}" ]; then
+            LDC_FLAGS+=("--mtriple=${LDC_TRIPLE}")
+          fi
+
+          PROGRAMS=(
+            rabcasm
+            rabcdasm
+            abcexport
+            abcreplace
+            swfbinexport
+            swfbinreplace
+            swfdecompress
+            swf7zcompress
+            swflzmacompress
+          )
+
+          for prog in "${PROGRAMS[@]}"; do
+            echo "* Building ${prog}"
+            OUT_BIN="$STAGE_DIR/${prog}${EXE_EXT}"
+            if [ "$BUILD_PLATFORM" = "windows" ]; then
+              OUT_BIN="$(cygpath -w "$OUT_BIN")"
+            fi
+            ldc2 "${LDC_FLAGS[@]}" "-of=${OUT_BIN}" "${prog}.d"
+          done
+
+          cp README.md COPYING CHANGELOG.md asasm.hrc "$STAGE_DIR/"
+          ls -lh "$STAGE_DIR"
+
+          echo "ARCHIVE_NAME=$ARCHIVE_NAME" >> "$GITHUB_ENV"
+          echo "STAGE_PARENT=$STAGE_PARENT" >> "$GITHUB_ENV"
+          echo "STAGE_DIR=$STAGE_DIR" >> "$GITHUB_ENV"
+
+      - name: Verify binaries
+        shell: bash
+        env:
+          BUILD_PLATFORM: ${{ matrix.platform }}
+          BUILD_ARCH: ${{ matrix.arch }}
+          MSYS_NO_PATHCONV: '1'
+        run: |
+          set -euo pipefail
+
+          if [ "$BUILD_PLATFORM" = "linux" ]; then
+            FILE_OUT=$(file "$STAGE_DIR/rabcdasm")
+            echo "$FILE_OUT"
+            if [ "$BUILD_ARCH" = "x86_64" ]; then
+              grep -q "x86-64" <<< "$FILE_OUT"
+            else
+              grep -qi "aarch64\|arm64" <<< "$FILE_OUT"
+            fi
+            LDD_OUT=$(ldd "$STAGE_DIR/swflzmacompress")
+            echo "$LDD_OUT"
+            if grep -qi "liblzma" <<< "$LDD_OUT"; then
+              echo "Unexpected dynamic dependency on liblzma" >&2
+              exit 1
+            fi
+          elif [ "$BUILD_PLATFORM" = "macos" ]; then
+            FILE_OUT=$(file "$STAGE_DIR/rabcdasm")
+            echo "$FILE_OUT"
+            grep -q "$BUILD_ARCH" <<< "$FILE_OUT"
+            OTOOL_OUT=$(otool -L "$STAGE_DIR/swflzmacompress")
+            echo "$OTOOL_OUT"
+            if grep -qi "liblzma" <<< "$OTOOL_OUT"; then
+              echo "Unexpected dynamic dependency on liblzma" >&2
+              exit 1
+            fi
+          elif [ "$BUILD_PLATFORM" = "windows" ]; then
+            RABCDASM_WIN="$(cygpath -w "$STAGE_DIR/rabcdasm.exe")"
+            LZMA_WIN="$(cygpath -w "$STAGE_DIR/swflzmacompress.exe")"
+            HEADERS_OUT=$(dumpbin /headers "$RABCDASM_WIN")
+            grep -i "machine" <<< "$HEADERS_OUT"
+            if [ "$BUILD_ARCH" = "x86_64" ]; then
+              grep -qi "8664 machine" <<< "$HEADERS_OUT"
+            else
+              grep -qi "AA64 machine" <<< "$HEADERS_OUT"
+            fi
+            DEPS_OUT=$(dumpbin /dependents "$LZMA_WIN")
+            echo "$DEPS_OUT"
+            if grep -qi "lzma.*\.dll" <<< "$DEPS_OUT"; then
+              echo "Unexpected dynamic dependency on liblzma" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Package release archive
+        shell: bash
+        env:
+          BUILD_PLATFORM: ${{ matrix.platform }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          MSYS_NO_PATHCONV: '1'
+        run: |
+          set -euo pipefail
+
+          WORK_TEMP="$RUNNER_TEMP"
+          if [ "$BUILD_PLATFORM" = "windows" ]; then
+            WORK_TEMP="$(cygpath -u "$RUNNER_TEMP")"
+          fi
+
+          DIST_DIR="$WORK_TEMP/dist"
+          mkdir -p "$DIST_DIR"
+          ARCHIVE_FILE="${ARCHIVE_NAME}.${ARCHIVE_EXT}"
+
+          if [ "$ARCHIVE_EXT" = "tar.gz" ]; then
+            COPYFILE_DISABLE=1 tar -C "$STAGE_PARENT" -czf "$DIST_DIR/$ARCHIVE_FILE" "$ARCHIVE_NAME"
+            ARCHIVE_PATH_NATIVE="$DIST_DIR/$ARCHIVE_FILE"
+          else
+            ARCHIVE_PATH_NATIVE="$(cygpath -w "$DIST_DIR/$ARCHIVE_FILE")"
+            (cd "$STAGE_PARENT" && 7z a -tzip -mx=9 "$ARCHIVE_PATH_NATIVE" "$ARCHIVE_NAME")
+          fi
+
+          ls -lh "$DIST_DIR/$ARCHIVE_FILE"
+          echo "ARCHIVE_PATH=$ARCHIVE_PATH_NATIVE" >> "$GITHUB_ENV"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rabcdasm-${{ matrix.target }}
+          path: ${{ env.ARCHIVE_PATH }}
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rabcdasm-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum rabcdasm-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RELEASE_NAME: ${{ inputs.release_name }}
+          IS_DRAFT: ${{ inputs.draft }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          TITLE="${RELEASE_NAME:-RABCDAsm ${TAG}}"
+          FLAGS=(
+            --target "${GITHUB_SHA}"
+            --title "${TITLE}"
+            --generate-notes
+          )
+
+          if [ "$IS_DRAFT" = "true" ]; then
+            FLAGS+=(--draft)
+          fi
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          gh release create "$TAG" dist/* "${FLAGS[@]}"
