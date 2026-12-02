@@ -18,6 +18,7 @@
 
 module swf7zcompress;
 
+import std.bitmanip;
 import std.file;
 import std.process;
 import std.zlib;
@@ -46,7 +47,7 @@ ubyte[] gzip2zlib(ubyte[] data, uint adler)
 		while (*p++) {}
 
 	ubyte[] chdr = [0x78, 0xDA]; // 11011010
-	return chdr ~ data[p-data.ptr..data.length-8] ~ cast(ubyte[])[adler];
+	return chdr ~ data[p-data.ptr..data.length-8] ~ nativeToBigEndian(adler)[];
 }
 
 void main(string[] args)
@@ -76,7 +77,7 @@ void main(string[] args)
 		remove(arg ~ ".tempdata");
 		auto gzipdata = cast(ubyte[])read(arg ~ ".tempdata.gz");
 		remove(arg ~ ".tempdata.gz");
-		auto zlibdata = gzip2zlib(gzipdata, adler32(0, data));
+		auto zlibdata = gzip2zlib(gzipdata, adler32(1, data));
 		swf = swf[0..8] ~ zlibdata;
 		write(arg, swf);
 	}
